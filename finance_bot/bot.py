@@ -9,6 +9,7 @@ import secrets
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import IntEnum
+from html import escape
 from typing import Any, Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -1157,16 +1158,16 @@ async def confirm_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
     subcategory_label = "Источник дохода" if transaction_type == "Доход" else "Подкатегория"
     receipt = (
         "✅ Операция добавлена в лист «Траты».\n\n"
-        f"Дата: {_display_transaction_date(date_value)}\n"
-        f"Тип: {transaction_type}\n"
-        f"Категория: {category}\n"
-        f"{subcategory_label}: {subcategory}\n"
-        f"Сумма: {amount} ₽"
+        f"Дата: {escape(_display_transaction_date(date_value))}\n"
+        f"Тип: {escape(str(transaction_type))}\n"
+        f"Категория: {escape(str(category))}\n"
+        f"{subcategory_label}: {escape(str(subcategory))}\n"
+        f"Сумма: <b><u>{amount} ₽</u></b>"
     )
     if note:
-        receipt += f"\nПримечание: {note}"
+        receipt += f"\nПримечание: {escape(str(note))}"
     _forget_flow(context)
-    await query.edit_message_text(receipt)
+    await query.edit_message_text(receipt, parse_mode="HTML")
     return ConversationHandler.END
 
 

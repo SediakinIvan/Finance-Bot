@@ -1156,7 +1156,7 @@ class TelegramHandlerTests(unittest.TestCase):
         )
         receipts = []
         for kind, category, subcategory, amount, note, action in [
-            ("Расход", "Кафе", "Кофе", 250, "я" * 1000, "yes"),
+            ("Расход", "Кафе", "Кофе", 250, "<чек>& " + "я" * 993, "yes"),
             ("Доход", "Доход", "Зарплата", 400, "", "yes"),
             ("Расход", "Кафе", "Кофе", 300, "", "no"),
             ("Расход", "Кафе", "Кофе", 999, "", "yes"),
@@ -1182,12 +1182,16 @@ class TelegramHandlerTests(unittest.TestCase):
             elif action == "no":
                 self.assertIn("Операция отменена", query.edit_message_text.await_args.args[0])
             else:
+                self.assertEqual(query.edit_message_text.await_args.kwargs["parse_mode"], "HTML")
                 receipts.append(query.edit_message_text.await_args.args[0])
         self.assertEqual([row[3] for row in writes], [250, 400])
         self.assertIn("Дата: 20.11.2026\nТип: Расход\nКатегория: Кафе", receipts[0])
-        self.assertIn("Подкатегория: Кофе\nСумма: 250 ₽\nПримечание: " + "я" * 1000, receipts[0])
+        self.assertIn(
+            "Подкатегория: Кофе\nСумма: <b><u>250 ₽</u></b>\nПримечание: &lt;чек&gt;&amp; " + "я" * 993,
+            receipts[0],
+        )
         self.assertLess(len(receipts[0]), 4096)
-        self.assertIn("Источник дохода: Зарплата\nСумма: 400 ₽", receipts[1])
+        self.assertIn("Источник дохода: Зарплата\nСумма: <b><u>400 ₽</u></b>", receipts[1])
         self.assertNotIn("Примечание", receipts[1])
 
     def test_delete_recent_shows_newest_first_and_deletes_selected_physical_row(self) -> None:
