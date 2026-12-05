@@ -32,6 +32,7 @@ from finance_bot import archive_ui
 from finance_bot.analytics import CategoryAnalytics, MonthlyAnalytics
 from finance_bot.charts import render_donut_chart
 from finance_bot.config import Settings
+from finance_bot.ledger import LedgerError, normalize_date
 from finance_bot.sheets import (
     CategoryOption,
     SheetsError,
@@ -261,7 +262,7 @@ def _delete_choice_keyboard(
     rows: list[list[InlineKeyboardButton]] = []
     for index, record in enumerate(reversed(records), start=1):
         date_value, category, _, amount, _, _ = record.values
-        label = f"{index}. {date_value} · {category[:22]} · {amount[:12]} ₽"
+        label = f"{index}. {_display_transaction_date(date_value)} · {category[:22]} · {amount[:12]} ₽"
         rows.append(
             [
                 InlineKeyboardButton(
@@ -283,6 +284,16 @@ def _delete_choice_keyboard(
 
 def _format_date(value: date) -> str:
     return value.strftime("%d.%m.%Y")
+
+
+def _display_transaction_date(value: str | int | float) -> str:
+    parsed_value = value
+    if isinstance(value, str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value.strip()):
+        parsed_value = Decimal(value)
+    try:
+        return _format_date(normalize_date(parsed_value))
+    except LedgerError:
+        return str(value)
 
 
 def _parse_date(value: str) -> date:
@@ -451,7 +462,7 @@ def _recent_transaction_messages(records: Sequence[TransactionRecord]) -> list[s
         row = record.values
         date_value, category, subcategory, amount, transaction_type, note = row
         blocks.append(
-            f"{number}. Дата: {date_value}\n"
+            f"{number}. Дата: {_display_transaction_date(date_value)}\n"
             f"   Тип: {transaction_type}\n"
             f"   Категория: {category}\n"
             f"   Подкатегория: {subcategory}\n"
@@ -494,7 +505,7 @@ async def show_recent_transactions(
 def _transaction_details(record: TransactionRecord) -> str:
     date_value, category, subcategory, amount, transaction_type, note = record.values
     return (
-        f"Дата: {date_value}\n"
+        f"Дата: {_display_transaction_date(date_value)}\n"
         f"Тип: {transaction_type}\n"
         f"Категория: {category}\n"
         f"Подкатегория: {subcategory}\n"
@@ -1142,8 +1153,20 @@ async def confirm_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
         _forget_flow(context)
         return ConversationHandler.END
 
-    await query.edit_message_text("✅ Операция добавлена в лист «Траты».")
+    date_value, category, subcategory, amount, transaction_type, note = row
+    subcategory_label = "Источник дохода" if transaction_type == "Доход" else "Подкатегория"
+    receipt = (
+        "✅ Операция добавлена в лист «Траты».\n\n"
+        f"Дата: {_display_transaction_date(date_value)}\n"
+        f"Тип: {transaction_type}\n"
+        f"Категория: {category}\n"
+        f"{subcategory_label}: {subcategory}\n"
+        f"Сумма: {amount} ₽"
+    )
+    if note:
+        receipt += f"\nПримечание: {note}"
     _forget_flow(context)
+    await query.edit_message_text(receipt)
     return ConversationHandler.END
 
 

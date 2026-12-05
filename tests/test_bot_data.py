@@ -14,10 +14,12 @@ from telegram.ext import ConversationHandler
 from finance_bot.bot import (
     _parse_amount,
     _parse_date,
+    _recent_transaction_messages,
     _choice_emoji,
     _reject_unauthorized_callback,
     _store,
     confirm_transaction_deletion,
+    confirm_save,
     show_analytics,
     show_category_analytics,
     show_category_analytics_choices,
@@ -1119,12 +1121,81 @@ class TelegramHandlerTests(unittest.TestCase):
             "   Примечание: с коллегой"
         )
 
+    def test_recent_dates_preserve_all_rows_and_order(self) -> None:
+        dates = ["46346"] * 10 + [46346, 46346.5, "46346.5", "2026-11-20", "20.11.2026", "неизвестно"]
+        records = [
+            TransactionRecord(index + 2, (value, "Кафе", "Кофе", str(index), "Расход", ""))
+            for index, value in enumerate(dates, start=1)
+        ]
+        message = "\n".join(_recent_transaction_messages(records))
+        for index in range(1, len(records)):
+            self.assertIn(f"{index}. Дата: 20.11.2026\n", message)
+        self.assertIn(f"{len(records)}. Дата: неизвестно\n", message)
+        self.assertEqual(
+            [line.strip() for line in message.splitlines() if line.strip().startswith("Сумма:")],
+            [f"Сумма: {index} ₽" for index in range(1, len(records) + 1)],
+        )
+
+    def test_save_receipts_and_failure_paths(self) -> None:
+        settings = Settings(
+            telegram_token="123456:unit-test-token",
+            allowed_telegram_user_id=123456,
+            google_credentials_file=Path("service-account.json"),
+            spreadsheet_id="test-sheet-id",
+        )
+        writes = []
+
+        def append_transaction(row):
+            if row[3] == 999:
+                raise SheetsError("write result unknown")
+            writes.append(row)
+
+        store = SimpleNamespace(append_transaction=append_transaction)
+        application = SimpleNamespace(
+            bot_data={"settings": settings, "sheets_stores": {123456: store}}
+        )
+        receipts = []
+        for kind, category, subcategory, amount, note, action in [
+            ("Расход", "Кафе", "Кофе", 250, "я" * 1000, "yes"),
+            ("Доход", "Доход", "Зарплата", 400, "", "yes"),
+            ("Расход", "Кафе", "Кофе", 300, "", "no"),
+            ("Расход", "Кафе", "Кофе", 999, "", "yes"),
+        ]:
+            context = SimpleNamespace(application=application, user_data={
+                "pnl_date": "20.11.2026", "pnl_type": kind, "pnl_category": category,
+                "pnl_subcategory": subcategory, "pnl_amount": amount, "pnl_note": note,
+            })
+            user = SimpleNamespace(id=123456)
+            query = SimpleNamespace(
+                from_user=user, data=f"save:{action}", answer=AsyncMock(),
+                edit_message_text=AsyncMock(), edit_message_reply_markup=AsyncMock(),
+                message=SimpleNamespace(reply_text=AsyncMock()),
+            )
+            update = SimpleNamespace(
+                callback_query=query, effective_user=user,
+                effective_chat=SimpleNamespace(type="private"),
+            )
+            self.assertEqual(asyncio.run(confirm_save(update, context)), ConversationHandler.END)
+            if amount == 999:
+                query.edit_message_text.assert_not_awaited()
+                self.assertIn("Не удалось подтвердить", query.message.reply_text.await_args.args[0])
+            elif action == "no":
+                self.assertIn("Операция отменена", query.edit_message_text.await_args.args[0])
+            else:
+                receipts.append(query.edit_message_text.await_args.args[0])
+        self.assertEqual([row[3] for row in writes], [250, 400])
+        self.assertIn("Дата: 20.11.2026\nТип: Расход\nКатегория: Кафе", receipts[0])
+        self.assertIn("Подкатегория: Кофе\nСумма: 250 ₽\nПримечание: " + "я" * 1000, receipts[0])
+        self.assertLess(len(receipts[0]), 4096)
+        self.assertIn("Источник дохода: Зарплата\nСумма: 400 ₽", receipts[1])
+        self.assertNotIn("Примечание", receipts[1])
+
     def test_delete_recent_shows_newest_first_and_deletes_selected_physical_row(self) -> None:
         older = TransactionRecord(
             2, ("09.10.2026", "Продукты", "Магазин", "500", "Расход", "")
         )
         newest = TransactionRecord(
-            5, ("11.10.2026", "Кафе", "Кофе", "250", "Расход", "")
+            5, ("46346", "Кафе", "Кофе", "250", "Расход", "")
         )
         deleted: list[TransactionRecord] = []
         store = SimpleNamespace(
@@ -1163,7 +1234,7 @@ class TelegramHandlerTests(unittest.TestCase):
         self.assertEqual(
             [button.text for button in buttons[:2]],
             [
-                "1. 11.10.2026 · Кафе · 250 ₽",
+                "1. 20.11.2026 · Кафе · 250 ₽",
                 "2. 09.10.2026 · Продукты · 500 ₽",
             ],
         )
@@ -1185,7 +1256,7 @@ class TelegramHandlerTests(unittest.TestCase):
 
         self.assertEqual(result, State.DELETE_CONFIRM)
         self.assertIs(context.user_data["delete_pending"], newest)
-        self.assertIn("11.10.2026", select_query.edit_message_text.await_args.args[0])
+        self.assertIn("20.11.2026", select_query.edit_message_text.await_args.args[0])
 
         confirm_keyboard = select_query.edit_message_text.await_args.kwargs["reply_markup"]
         confirm_query = SimpleNamespace(
