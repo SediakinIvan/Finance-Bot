@@ -82,7 +82,6 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
     async def prepare_draft(self):
         self.model.choose.side_effect = [
             ("draft", {"date": "2026-11-20", "kind": "Расход", "amount": 350, "category": "кофе"}),
-            ("pair", {"index": 1}),
         ]
         await self.message("Кофе 350")
         return self.confirmation()
@@ -100,7 +99,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_draft_revision_and_repeated_callback(self):
         old_key, old_code = await self.prepare_draft()
-        self.model.choose.side_effect = [("draft", {"category": "обед"}), ("pair", {"index": 2})]
+        self.model.choose.side_effect = [("draft", {"category": "обед"})]
         self.assertIn("Обед", await self.message("Нет, это обед"))
         self.assertEqual(self.store.load_taxonomy.call_count, 2)
         key, code = self.confirmation()
@@ -132,11 +131,12 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.model.choose.side_effect = [
             ("draft", {"new": True, "kind": "Доход", "amount": 1000, "category": "зарплата"}),
             ("draft", {"date": "2026-11-20"}),
-            ("pair", {"index": 1}),
+            ("draft", {"amount": 1200, "category": "Доход / Зарплата"}),
         ]
         self.assertIn("Когда", await self.message("получил зарплату 1000"))
         self.store.load_taxonomy.assert_not_called()
         self.assertIn("Зарплата", await self.message("20 ноября"))
+        self.assertIn("1200 ₽", await self.message("Зарплата была 1200"))
         key, code = self.confirmation()
         self.assertIn("Источник дохода: Зарплата", await self.callback(key, code))
         self.store.append_transaction.assert_called_once()

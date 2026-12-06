@@ -47,7 +47,8 @@ _INSTRUCTION = (
     "Ты разговорный помощник FinanceBot. Отвечай кратко по-русски. "
     "Организуй действия только описанными функциями. Для сообщения о покупке или доходе "
     "используй draft, даже если поля неполные. Для правки текущего черновика меняй только "
-    "запрошенные поля. Даты сегодня и вчера вычисляй по полю сегодня. Если дата не указана, "
+    "запрошенные поля и передавай new=false; повтор имени зарплаты или покупки "
+    "при уточнении суммы не означает новую операцию. Даты сегодня и вчера вычисляй по полю сегодня. Если дата не указана, "
     "оставь поле пустым. Для вопросов о книге всегда выбирай функцию, не придумывай цифры. "
     "Запись выполняется после нажатия кнопки владельцем. Никогда не утверждай, что уже "
     "сохранил, удалил или изменил данные. Для администрирования выбирай manual."
@@ -132,7 +133,11 @@ async def _draft(session, store, model, text, args):
     pair = session.pair
     if kind and pair and pair.transaction_type != kind:
         pair = None
-    if category_hint:
+    if category_hint and (
+        pair is None or category_hint.casefold() not in {
+            pair.category.casefold(), pair.subcategory.casefold(), session.category_hint.casefold(),
+        }
+    ):
         pair = None
     session.fields, session.pair, session.category_hint = fields, pair, hint
     for key, question in (
@@ -147,20 +152,9 @@ async def _draft(session, store, model, text, args):
                    if item.transaction_type == fields["kind"]]
         if not options:
             return "В справочнике нет активных категорий для этого типа операции.", None
-        name, choice = await model.choose(
-            "Выбери только одну подходящую пару из списка вызовом pair. "
-            "Если назначение подходит нескольким парам или данных мало, выбери индекс 0.",
-            {"сообщение": text, "подсказка": hint, "варианты": [
-                [i, option.category, option.subcategory]
-                for i, option in enumerate(options, start=1)
-            ]}, _PAIR,
-        )
-        index = choice.get("index")
-        if name != "pair" or type(index) is not int or not 0 <= index <= len(options):
-            raise ModelError
-        if index == 0:
+        pair = await _choose_pair(model, options, hint, text)
+        if pair is None:
             return "Уточните категорию и подкатегорию операции из вашего справочника.", None
-        pair = options[index - 1]
         session.pair = pair
     session.confirmation = uuid4().hex
     record = _row(session)
@@ -177,6 +171,31 @@ async def _draft(session, store, model, text, args):
     if fields.get("note"):
         preview += f"\nПримечание: {fields['note']}"
     return preview, buttons
+
+
+async def _choose_pair(model, options, hint, text):
+    hint_words = hint.casefold()
+    matches = [
+        option for option in options
+        if re.search(r"(?<!\w)" + re.escape(option.subcategory.casefold()) + r"(?!\w)", hint_words)
+    ]
+    if len(matches) > 1:
+        matches = [option for option in matches if option.category.casefold() in hint_words]
+    if len(matches) == 1:
+        return matches[0]
+    name, choice = await model.choose(
+        "Выбери одну подходящую пару вызовом pair. Используй индекс из списка. "
+        "Если название подкатегории явно указано, выбирай её. "
+        "Для неоднозначного назначения верни 0.",
+        {"сообщение": text, "подсказка": hint, "варианты": [
+            [i, option.category, option.subcategory]
+            for i, option in enumerate(options, start=1)
+        ]}, _PAIR,
+    )
+    index = choice.get("index")
+    if name != "pair" or type(index) is not int or not 0 <= index <= len(options):
+        raise ModelError
+    return options[index - 1] if index else None
 
 
 def _row(session):
