@@ -10,12 +10,25 @@ from uuid import uuid4
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
+from finance_bot.analytics import match_analytics_label
 from finance_bot.gigachat import GigaChat, ModelError
 from finance_bot.sheets import CategoryOption, SheetsError, TransactionNotWrittenError
 from finance_bot.v2_sheets import TaxonomyChangedError
 
 _SESSION = "finance_agent_session"
 _TTL = 30 * 60
+_DAY = re.compile(
+    r"\b(?:сегодня|вчера|позавчера|завтра|число)\b|"
+    r"(?<!\d)(?:0?[1-9]|[12]\d|3[01])[./](?:0?[1-9]|1[0-2])(?:[./]\d{2,4})?(?!\d)|"
+    r"\b\d{4}-\d{2}-\d{2}\b|"
+    r"\b\d{1,2}\s+(?:января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)\b",
+    re.IGNORECASE,
+)
+_DATE_EDIT = re.compile(r"\b(?:дата|дату|датой|понедельник\w*|вторник\w*|среду|четверг\w*|пятниц\w*|суббот\w*|воскресень\w*)\b", re.IGNORECASE)
+_CORRECTION = re.compile(r"^\s*(?:нет\b|уточнение\b|исправ\w*\b|поменя\w*\b|измени\w*\b|поставь\b)", re.IGNORECASE)
+_ANALYTICS_QUERY = re.compile(r"\b(?:сколько|траты|расходы|доходы|аналитик\w*|потрат\w*)\b", re.IGNORECASE)
+_DAILY_UNAVAILABLE = "Итоги за отдельный день пока недоступны. Могу показать расходы за месяц, выбранный в «Аналитике»."
+
 
 
 def _function(name, description, **fields):
@@ -65,6 +78,7 @@ class Session:
     category_hint: str = ""
     confirmation: str = ""
     last_exchange: tuple[str, str] = ("", "")
+    pending_analytics: dict = field(default_factory=dict)
 
     def reset_draft(self):
         self.fields.clear()
@@ -111,7 +125,7 @@ async def _draft(session, store, model, text, args):
     new = args.get("new", False)
     if type(new) is not bool or set(args) - {"new", "date", "kind", "amount", "category", "note"}:
         raise ModelError
-    if new:
+    if new and not (session.fields and _CORRECTION.search(text)):
         session.reset_draft()
     fields = dict(session.fields)
     kind = _string(args, "kind")
@@ -119,7 +133,8 @@ async def _draft(session, store, model, text, args):
         if kind not in {"Доход", "Расход"}:
             raise ModelError
         fields["kind"] = kind
-    if date_text := _string(args, "date"):
+    date_text = _string(args, "date")
+    if date_text and (_DAY.search(text) or _DATE_EDIT.search(text)):
         fields["date"] = bot._format_date(bot._parse_date(date_text))
     if "amount" in args:
         amount = args["amount"]
@@ -204,7 +219,7 @@ def _row(session):
             fields["kind"], fields.get("note", "")]
 
 
-async def _analytics(store, args):
+async def _analytics(store, args, session):
     from finance_bot import bot
 
     category = _string(args, "category")
@@ -213,7 +228,11 @@ async def _analytics(store, args):
     detail = args.get("detail", False)
     if set(args) - {"category", "subcategory", "period", "detail"}:
         raise ModelError
-    if (period and not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", period)) or type(detail) is not bool:
+    if _DAY.search(period):
+        return _DAILY_UNAVAILABLE
+    if period and not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", period):
+        return "Уточните месяц. Доступна аналитика за период, выбранный в книге."
+    if type(detail) is not bool:
         raise ModelError
     if subcategory or detail:
         if not category:
@@ -225,16 +244,22 @@ async def _analytics(store, args):
     if period and period != f"{data.year:04d}-{data.month:02d}":
         return f"В книге доступен отчёт за {label}. Запрошенный период недоступен."
     if subcategory:
-        matches = [item for item in data.subcategories if item.label.casefold() == subcategory.casefold()]
+        choices = data.subcategories
+        query = subcategory
     elif detail:
         return bot._category_analytics_text(data, label)
     elif category:
-        matches = [item for item in data.categories if item.label.casefold() == category.casefold()]
+        choices = data.categories
+        query = category
     else:
         return bot._monthly_analytics_text(data)
-    if len(matches) != 1:
-        return f"За {label} не нашёл такую категорию или подкатегорию. Уточните название."
-    match = matches[0]
+    names = [item.label for item in choices]
+    chosen = match_analytics_label(query, names)
+    if chosen is None:
+        session.pending_analytics = args
+        options = ", ".join(names[:12])
+        return f"За {label} не нашёл однозначного совпадения. Уточните название. Варианты: {options or 'нет'}."
+    match = next(item for item in choices if item.label == chosen)
     return f"{match.label}, {label}: {bot._format_rubles(match.amount)} ₽."
 
 
@@ -259,13 +284,21 @@ async def handle_text(update, context):
     name = ""
     try:
         today = datetime.now(bot._timezone(context)).date().isoformat()
-        name, args = await model.choose(_INSTRUCTION, {
-            "сегодня": today, "сообщение": text, "предыдущая реплика": session.last_exchange,
-            "черновик": session.fields,
-            "категория черновика": (
-                [session.pair.category, session.pair.subcategory] if session.pair else session.category_hint
-            ),
-        }, _FUNCTIONS)
+        pending, session.pending_analytics = session.pending_analytics, {}
+        category_reply = re.fullmatch(r"категория\s+(.+)", text, re.IGNORECASE)
+        if _ANALYTICS_QUERY.search(text) and _DAY.search(text):
+            await message.reply_text(_DAILY_UNAVAILABLE)
+            return
+        if pending and category_reply:
+            name, args = "analytics", {**pending, "category": category_reply[1]}
+        else:
+            name, args = await model.choose(_INSTRUCTION, {
+                "сегодня": today, "сообщение": text, "предыдущая реплика": session.last_exchange,
+                "черновик": session.fields, "предыдущий запрос аналитики": pending,
+                "категория черновика": (
+                    [session.pair.category, session.pair.subcategory] if session.pair else session.category_hint
+                ),
+            }, _FUNCTIONS)
         if name == "draft":
             reply, markup = await _draft(session, store, model, text, args)
         elif name == "recent":
@@ -273,7 +306,7 @@ async def handle_text(update, context):
                 await message.reply_text(part)
             return
         elif name == "analytics":
-            reply = await _analytics(store, args)
+            reply = await _analytics(store, args, session)
         elif name == "manual":
             reply = "Для этого действия используйте штатное меню. Справочник редактируется через «Категории»."
         elif name == "cancel":

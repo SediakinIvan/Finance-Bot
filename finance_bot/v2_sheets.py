@@ -9,7 +9,7 @@ from typing import Any, Sequence
 from uuid import UUID
 
 from finance_bot.analytics import (
-    AnalyticsValue, CategoryAnalytics, MonthlyAnalytics, _amount, parse_monthly_analytics,
+    AnalyticsValue, CategoryAnalytics, MonthlyAnalytics, _amount, match_analytics_label, parse_monthly_analytics,
 )
 from finance_bot.category_projections import DETAIL_HEADERS, DETAIL_SHEET, SNAPSHOT_HEADERS, SNAPSHOT_SHEET, sheet_rows, taxonomy_view
 from finance_bot.category_schema import RegistryReader, SchemaError, TRANSACTION_HEADERS, read_table, METADATA_SHEET, WorkbookMetadata
@@ -314,11 +314,12 @@ class V2GoogleSheetsStore(GoogleSheetsStore):
     @_guard
     def get_category_analytics_by_name(self, name: str) -> CategoryAnalytics:
         registry = self._registry()
-        matches = [item for item in registry.categories
-                   if item.transaction_type == "Расход" and item.name.casefold() == name.casefold()]
-        if len(matches) != 1:
+        categories = [item for item in registry.categories if item.transaction_type == "Расход"]
+        chosen = match_analytics_label(name, [item.name for item in categories])
+        if chosen is None:
             raise SheetsError("Уточните название категории для аналитики.")
-        return self._category_analytics(registry, matches[0])
+        parent = next(item for item in categories if item.name == chosen)
+        return self._category_analytics(registry, parent)
 
     def _category_analytics(self, registry, parent):
         category_id = parent.category_id

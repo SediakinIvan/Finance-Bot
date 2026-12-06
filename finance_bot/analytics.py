@@ -190,3 +190,26 @@ def parse_category_analytics(
     raise AnalyticsError(
         f"The Analytics sheet has no subcategory totals for '{category}'."
     )
+
+
+def match_analytics_label(query: str, labels: Sequence[str]) -> str | None:
+    """Resolve a unique label by text, allowing reordered words and separators."""
+    def words(value: str) -> set[str]:
+        return set(re.findall(r"[^\W_]+", value.casefold().replace("ё", "е"))) - {"и"}
+
+    for mode in ("exact", "same words", "subset"):
+        wanted = words(query)
+        if not wanted:
+            return None
+        matches = []
+        for label in labels:
+            candidate = words(label)
+            if (
+                (mode == "exact" and label.strip().casefold() == query.strip().casefold())
+                or (mode == "same words" and candidate == wanted)
+                or (mode == "subset" and wanted <= candidate)
+            ):
+                matches.append(label)
+        if matches:
+            return matches[0] if len(matches) == 1 else None
+    return None

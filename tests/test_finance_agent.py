@@ -83,7 +83,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.model.choose.side_effect = [
             ("draft", {"date": "2026-11-20", "kind": "Расход", "amount": 350, "category": "кофе"}),
         ]
-        await self.message("Кофе 350")
+        await self.message("20.11.2026 кофе 350")
         return self.confirmation()
 
     async def test_manual_conversation_has_priority_and_other_chats_are_ignored(self):
@@ -126,6 +126,47 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(expected, await self.callback(key, code))
                 await self.callback(key, code)
                 self.store.append_transaction.assert_called_once()
+
+    async def test_date_change_needs_a_date_in_the_message(self):
+        await self.prepare_draft()
+        self.model.choose.side_effect = [
+            ("draft", {"new": True, "amount": 450, "date": "2026-11-21"}),
+            ("draft", {"date": "2026-11-22"}),
+        ]
+        self.assertIn("Дата: 20.11.2026", await self.message("Исправь сумму на 450"))
+        self.assertIn("Дата: 22.11.2026", await self.message("Поменяй дату на 22.11"))
+        key, code = self.confirmation()
+        await self.callback(key, code)
+        self.assertEqual(self.store.append_transaction.call_args.args[0][0], "22.11.2026")
+
+    async def test_monthly_category_aliases_and_unsupported_day(self):
+        monthly = self.store.get_monthly_analytics.return_value
+        self.store.get_monthly_analytics.return_value = MonthlyAnalytics(
+            monthly.month, monthly.year, monthly.expenses, monthly.income, monthly.balance,
+            (AnalyticsValue("Кафе / Рестораны", Decimal(350)),),
+        )
+        self.assertIn("отдельный день", await self.message("Сколько потратил на рестораны за 04.12?"))
+        self.store.get_monthly_analytics.assert_not_called()
+        self.model.choose.side_effect = [
+            ("analytics", {"category": "рестораны"}),
+            ("analytics", {"category": "заведения"}),
+        ]
+        self.assertIn("Кафе / Рестораны, ноябрь 2026: 350", await self.message("Сколько на рестораны?"))
+        self.assertIn("Уточните название", await self.message("Сколько на заведения?"))
+        self.assertIn("Кафе / Рестораны, ноябрь 2026: 350", await self.message("Категория рестораны/кафе"))
+        self.assertEqual(self.model.choose.await_count, 2)
+
+    async def test_ambiguous_alias_does_not_choose_a_total(self):
+        self.store.get_monthly_analytics.return_value = MonthlyAnalytics(
+            11, 2026, Decimal(350), Decimal(0), Decimal(0),
+            (AnalyticsValue("Кафе / Рестораны", Decimal(200)),
+             AnalyticsValue("Рестораны / Доставка", Decimal(150))),
+        )
+        self.model.choose.return_value = ("analytics", {"category": "рестораны"})
+        reply = await self.message("Сколько на рестораны?")
+        self.assertIn("Уточните название", reply)
+        self.assertNotIn("200 ₽", reply)
+        self.assertNotIn("150 ₽", reply)
 
     async def test_income_can_be_completed_across_turns(self):
         self.model.choose.side_effect = [
