@@ -88,7 +88,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_manual_conversation_has_priority_and_other_chats_are_ignored(self):
         self.model.choose.return_value = ("reply", {"text": "Привет!"})
-        self.assertEqual(await self.message("привет"), "Привет!")
+        self.assertIn("Привет!", await self.message("привет"))
         self.model.choose.reset_mock()
         await self.message("привет", chat={"id": -1, "type": "group", "title": "Group"})
         await self.message("привет", user={**USER, "id": 20})
@@ -133,11 +133,53 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             ("draft", {"new": True, "amount": 450, "date": "2026-11-21"}),
             ("draft", {"date": "2026-11-22"}),
         ]
-        self.assertIn("Дата: 20.11.2026", await self.message("Исправь сумму на 450"))
+        self.assertIn("Дата: 20.11.2026", await self.message("Исправь сумму на 450 за кофе"))
         self.assertIn("Дата: 22.11.2026", await self.message("Поменяй дату на 22.11"))
         key, code = self.confirmation()
         await self.callback(key, code)
         self.assertEqual(self.store.append_transaction.call_args.args[0][0], "22.11.2026")
+
+    async def test_short_amount_corrections_do_not_call_the_model_or_write(self):
+        original_key, original_code = await self.prepare_draft()
+        self.model.choose.reset_mock()
+        self.model.choose.side_effect = ModelError()
+        for message, amount in (("Ой, 200 рублей", 200), ("Исправь сумму: 250 рублей", 250)):
+            with self.subTest(message=message):
+                reply = await self.message(message)
+                self.assertIn(f"Сумма: {amount} ₽", reply)
+                self.assertIn("Дата: 20.11.2026", reply)
+                self.assertIn("Подкатегория или источник: Кофе", reply)
+        await self.callback(original_key, original_code)
+        self.model.choose.assert_not_awaited()
+        self.store.load_taxonomy.assert_called_once()
+        self.store.append_transaction.assert_not_called()
+
+    async def test_greeting_and_delete_do_not_reuse_analytics_intent(self):
+        self.model.choose.return_value = ("analytics", {"category": "Кафе"})
+        await self.message("Сколько на кафе?")
+        self.model.choose.reset_mock()
+        self.assertIn("Привет!", await self.message("Привет"))
+        self.assertIn("итоги месяца", await self.message("Что ты можешь"))
+        self.assertIn("«Удалить последнюю»", await self.message("Удали последнюю операцию"))
+        self.assertIn("«Категории»", await self.message("Переименуй категорию Кафе"))
+        self.model.choose.assert_not_awaited()
+        self.store.get_monthly_analytics.assert_called_once()
+        self.store.get_recent_transactions.assert_not_called()
+
+    async def test_write_receipt_requires_callback_even_with_model_claim(self):
+        self.model.choose.side_effect = [
+            ("draft", {"date": "2026-11-20", "kind": "Расход", "amount": 500,
+                       "category": "кофе", "note": "вчера"}),
+            ("reply", {"text": "✅ Операция добавлена в лист «Траты»."}),
+        ]
+        reply = await self.message("Вчера кафе 500 рублей")
+        self.assertIn("Черновик", reply)
+        self.assertNotIn("Примечание", reply)
+        key, code = self.confirmation()
+        self.assertIn("Не удалось обработать", await self.message("Ты записал операцию?"))
+        self.store.append_transaction.assert_not_called()
+        self.assertIn("✅ Операция добавлена", await self.callback(key, code))
+        self.store.append_transaction.assert_called_once()
 
     async def test_monthly_category_aliases_and_unsupported_day(self):
         monthly = self.store.get_monthly_analytics.return_value
@@ -204,7 +246,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
     async def test_model_and_read_quota_failure(self):
         self.model.choose.side_effect = [ModelError(), ("recent", {})]
         self.store.get_recent_transactions.side_effect = SheetsError("HTTP 429")
-        self.assertIn("Не удалось обработать", await self.message("привет"))
+        self.assertIn("Не удалось обработать", await self.message("Расскажи о себе подробнее"))
         self.assertIn("429", await self.message("последние операции"))
         self.store.get_recent_transactions.assert_called_once()
 

@@ -29,6 +29,29 @@ _CORRECTION = re.compile(r"^\s*(?:нет\b|уточнение\b|исправ\w*\
 _ANALYTICS_QUERY = re.compile(r"\b(?:сколько|траты|расходы|доходы|аналитик\w*|потрат\w*)\b", re.IGNORECASE)
 _DAILY_UNAVAILABLE = "Итоги за отдельный день пока недоступны. Могу показать расходы за месяц, выбранный в «Аналитике»."
 
+_NEW_OPERATION = re.compile(r"^\s*(?:добавь|запиши|ещ[её]|новая операция)\b", re.IGNORECASE)
+_AMOUNT_ONLY = re.compile(
+    r"^(?:(?:ой|нет|уточнение)[,!:\s]+)?"
+    r"(?:(?:исправь|поменяй|измени|обнови|поставь)\s+)?"
+    r"(?:сумм[ау]\s*(?:на\s+|[:=]\s*)?)?"
+    r"([0-9]{1,16}(?:[ \u00a0][0-9]{3})*)\s*(?:руб(?:ль|ля|лей)?\.?|₽)?[.!]?$",
+    re.IGNORECASE,
+)
+_GREETING = re.compile(r"(?:привет(?:ик)?|здравствуй(?:те)?|добрый (?:день|вечер)|доброе утро)[!. ]*", re.IGNORECASE)
+_CAPABILITIES = re.compile(r"что ты (?:можешь|умеешь)(?: делать)?[?!. ]*", re.IGNORECASE)
+_CANCEL = re.compile(
+    r"(?:отмен(?:а|и(?:\s+(?:(?:текущий\s+)?черновик|ввод|операцию))?)|"
+    r"сбрось\s+(?:черновик|ввод)|забудь\s+(?:черновик|эту операцию))[!. ]*",
+    re.IGNORECASE,
+)
+_DELETE_REQUEST = re.compile(r"\b(?:удал\w*|стереть|сотри)\s+(?:последн\w*\s+)?(?:операци\w*|трат\w*|запис\w*|транзакци\w*)\b", re.IGNORECASE)
+_CATEGORY_ADMIN = re.compile(
+    r"\b(?:переимен\w*|созда\w*|добав\w*|удал\w*|перенес\w*|деактив\w*|восстанов\w*)"
+    r"\s+(?:(?:новую|эту)\s+)?(?:под)?категори[юий]\b", re.IGNORECASE,
+)
+_NOTE = re.compile(r"(?:^|[\s,])(?:примечание|комментарий)\s*[:=]\s*(.*)$", re.IGNORECASE | re.DOTALL)
+_MUTATION_CLAIM = re.compile(r"\b(?:сохранил[аи]?|записал[аи]?|добавил[аи]?|удалил[аи]?|"
+                             r"сохранен[аоы]?|записан[аоы]?|добавлен[аоы]?|удален[аоы]?)\b", re.IGNORECASE)
 
 
 def _function(name, description, **fields):
@@ -52,7 +75,6 @@ _FUNCTIONS = [
               period="string", category="string", subcategory="string", detail="boolean"),
     _function("manual", "Направить в штатное меню для управления категориями, удаления "
               "операций или закрытия месяца.", menu="string"),
-    _function("cancel", "Отменить текущий черновик."),
 ]
 _PAIR = [_function("pair", "Выбрать индекс одной подходящей активной пары или 0 при неоднозначности.",
                    index="integer")]
@@ -61,7 +83,10 @@ _INSTRUCTION = (
     "Организуй действия только описанными функциями. Для сообщения о покупке или доходе "
     "используй draft, даже если поля неполные. Для правки текущего черновика меняй только "
     "запрошенные поля и передавай new=false; повтор имени зарплаты или покупки "
-    "при уточнении суммы не означает новую операцию. Даты сегодня и вчера вычисляй по полю сегодня. Если дата не указана, "
+    "при уточнении суммы не означает новую операцию. Для исправлений не дублируй поля из черновика. "
+    "Приветствие и вопрос о возможностях не относятся к предыдущей теме. "
+    "Не обещай бюджетные советы или действия вне описанных функций. Не используй дату как примечание. "
+    "Даты сегодня и вчера вычисляй по полю сегодня. Если дата не указана, "
     "оставь поле пустым. Для вопросов о книге всегда выбирай функцию, не придумывай цифры. "
     "Запись выполняется после нажатия кнопки владельцем. Никогда не утверждай, что уже "
     "сохранил, удалил или изменил данные. Для администрирования выбирай manual."
@@ -125,7 +150,13 @@ async def _draft(session, store, model, text, args):
     new = args.get("new", False)
     if type(new) is not bool or set(args) - {"new", "date", "kind", "amount", "category", "note"}:
         raise ModelError
-    if new and not (session.fields and _CORRECTION.search(text)):
+    if new and not (
+        session.fields and (
+            _CORRECTION.search(text) or (
+                not _NEW_OPERATION.search(text) and not {"kind", "amount", "date"} <= args.keys()
+            )
+        )
+    ):
         session.reset_draft()
     fields = dict(session.fields)
     kind = _string(args, "kind")
@@ -141,8 +172,8 @@ async def _draft(session, store, model, text, args):
         if type(amount) is not int or not 0 < amount <= 2**53 - 1:
             raise ModelError
         fields["amount"] = amount
-    if "note" in args:
-        fields["note"] = _string(args, "note", 1000)
+    if note := _NOTE.search(text):
+        fields["note"] = _string({"note": note[1]}, "note", 1000)
     category_hint = _string(args, "category")
     hint = category_hint or session.category_hint
     pair = session.pair
@@ -289,16 +320,34 @@ async def handle_text(update, context):
         if _ANALYTICS_QUERY.search(text) and _DAY.search(text):
             await message.reply_text(_DAILY_UNAVAILABLE)
             return
-        if pending and category_reply:
+        amount_only = _AMOUNT_ONLY.fullmatch(text) if session.fields else None
+        if amount_only:
+            name, args = "draft", {"amount": int(re.sub(r"\s", "", amount_only[1]))}
+        elif _CANCEL.fullmatch(text):
+            name, args = "cancel", {}
+        elif _GREETING.fullmatch(text):
+            name, args = "reply", {"text": "Привет! Можно записать расход или спросить об итогах месяца."}
+        elif _CAPABILITIES.fullmatch(text):
+            name, args = "reply", {
+                "text": "Подготовлю расход или доход к подтверждению, покажу последние операции и итоги месяца."
+            }
+        elif _DELETE_REQUEST.search(text):
+            name, args = "manual", {"menu": "delete"}
+        elif _CATEGORY_ADMIN.search(text):
+            name, args = "manual", {"menu": "categories"}
+        elif pending and category_reply:
             name, args = "analytics", {**pending, "category": category_reply[1]}
         else:
             name, args = await model.choose(_INSTRUCTION, {
-                "сегодня": today, "сообщение": text, "предыдущая реплика": session.last_exchange,
+                "сегодня": today, "сообщение": text,
                 "черновик": session.fields, "предыдущий запрос аналитики": pending,
+                "предыдущая реплика": session.last_exchange,
                 "категория черновика": (
                     [session.pair.category, session.pair.subcategory] if session.pair else session.category_hint
                 ),
             }, _FUNCTIONS)
+            if name == "cancel":
+                raise ModelError
         if name == "draft":
             reply, markup = await _draft(session, store, model, text, args)
         elif name == "recent":
@@ -308,13 +357,16 @@ async def handle_text(update, context):
         elif name == "analytics":
             reply = await _analytics(store, args, session)
         elif name == "manual":
-            reply = "Для этого действия используйте штатное меню. Справочник редактируется через «Категории»."
+            if args.get("menu") == "delete":
+                reply = "Для удаления откройте «Удалить последнюю» или «Выбрать для удаления» и проверьте запись перед подтверждением."
+            else:
+                reply = "Для этого действия используйте штатное меню. Справочник редактируется через «Категории»."
         elif name == "cancel":
             session.reset_draft()
             reply = "Черновик отменён."
         elif name == "reply":
             reply = _string(args, "text", 1500)
-            if not reply:
+            if not reply or _MUTATION_CLAIM.search(reply.replace("ё", "е").replace("Ё", "Е")):
                 raise ModelError
         else:
             raise ModelError
