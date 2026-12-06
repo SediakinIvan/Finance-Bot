@@ -44,6 +44,18 @@ def prepare(production, destination, token):
         'GOOGLE_ANALYTICS_SHEET=Аналитика', 'BOT_TIMEZONE=Europe/Moscow', ''))
     if archive:
         content += ''.join(f'{k}={v}\n' for k,v in archive.items())
+    if destination.exists() and read_setting(destination, "FINANCE_AGENT_ENABLED").lower() == "true":
+        agent_key = read_setting(destination, "GIGACHAT_AUTH_KEY")
+        if not agent_key:
+            raise ValueError("Missing existing IFT GigaChat key")
+        agent = {"FINANCE_AGENT_ENABLED": "true", "GIGACHAT_AUTH_KEY": agent_key}
+        for name in ("GIGACHAT_MODEL", "GIGACHAT_SCOPE", "GIGACHAT_CA_PEM_B64"):
+            if value := read_setting(destination, name):
+                agent[name] = value
+        for value in agent.values():
+            if not re.fullmatch(r"[A-Za-z0-9._/+=:-]+", value):
+                raise ValueError("Invalid existing IFT GigaChat setting")
+        content += "".join(f"{name}={value}\n" for name, value in agent.items())
     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(dir=destination.parent, prefix='.test-env-')
     try:

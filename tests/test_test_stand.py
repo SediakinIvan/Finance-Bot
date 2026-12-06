@@ -48,3 +48,17 @@ class TestStandProvisioningTests(unittest.TestCase):
         self.target.write_text(content)
         with self.assertRaises(ValueError):prepare(self.production,self.target,'222:test_token')
         self.assertEqual(self.target.read_text(),content)
+
+    def test_preserves_only_the_test_agent_settings(self):
+        production = self.original + "FINANCE_AGENT_ENABLED=true\nGIGACHAT_AUTH_KEY=production-only\n"
+        self.production.write_text(production)
+        prepare(self.production, self.target, "222:test_token")
+        self.assertNotIn("GIGACHAT", self.target.read_text())
+
+        test_settings = "FINANCE_AGENT_ENABLED=true\nGIGACHAT_AUTH_KEY=test-only=\nGIGACHAT_MODEL=GigaChat\n"
+        with self.target.open("a") as test_env:
+            test_env.write(test_settings)
+        prepare(self.production, self.target, "222:test_token")
+        self.assertIn(test_settings, self.target.read_text())
+        self.assertNotIn("production-only", self.target.read_text())
+        self.assertEqual(self.production.read_text(), production)

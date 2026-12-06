@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,6 +29,12 @@ class Settings:
     month_archive_enabled: bool = False
     month_archive_url: str = ""
     month_archive_key: str = field(default="", repr=False)
+
+    finance_agent_enabled: bool = False
+    gigachat_key: str = field(default="", repr=False)
+    gigachat_model: str = "GigaChat-2"
+    gigachat_scope: str = "GIGACHAT_API_PERS"
+    gigachat_ca_pem: str = field(default="", repr=False)
 
     @property
     def authorized_telegram_user_ids(self) -> frozenset[int]:
@@ -109,7 +117,24 @@ class Settings:
                     raise ValueError("Archive is limited to the primary workbook owner")
             except ValueError as exc:
                 raise ConfigurationError(str(exc)) from None
+        agent_enabled = os.getenv("FINANCE_AGENT_ENABLED", "false").lower() == "true"
+        agent_key = os.getenv("GIGACHAT_AUTH_KEY", "").strip() if agent_enabled else ""
+        ca_pem = ""
+        if agent_enabled:
+            if not agent_key:
+                raise ConfigurationError("FINANCE_AGENT_ENABLED requires GIGACHAT_AUTH_KEY.")
+            try:
+                ca_pem = base64.b64decode(
+                    os.getenv("GIGACHAT_CA_PEM_B64", ""), validate=True
+                ).decode("ascii")
+            except (binascii.Error, UnicodeError):
+                raise ConfigurationError("Invalid GIGACHAT_CA_PEM_B64.") from None
         return cls(
+            finance_agent_enabled=agent_enabled,
+            gigachat_key=agent_key,
+            gigachat_model=os.getenv("GIGACHAT_MODEL", "GigaChat-2").strip(),
+            gigachat_scope=os.getenv("GIGACHAT_SCOPE", "GIGACHAT_API_PERS").strip(),
+            gigachat_ca_pem=ca_pem,
             month_archive_enabled=archive_enabled,
             month_archive_url=archive_url,
             month_archive_key=archive_key,

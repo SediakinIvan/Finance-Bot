@@ -309,7 +309,19 @@ class V2GoogleSheetsStore(GoogleSheetsStore):
     @_guard
     def get_category_analytics(self, category_id: str) -> CategoryAnalytics:
         registry = self._registry()
-        parent = registry.category(category_id)
+        return self._category_analytics(registry, registry.category(category_id))
+
+    @_guard
+    def get_category_analytics_by_name(self, name: str) -> CategoryAnalytics:
+        registry = self._registry()
+        matches = [item for item in registry.categories
+                   if item.transaction_type == "Расход" and item.name.casefold() == name.casefold()]
+        if len(matches) != 1:
+            raise SheetsError("Уточните название категории для аналитики.")
+        return self._category_analytics(registry, matches[0])
+
+    def _category_analytics(self, registry, parent):
+        category_id = parent.category_id
         summary_rows = self._analytics_rows(registry)
         summary = parse_monthly_analytics(summary_rows)
         details = []

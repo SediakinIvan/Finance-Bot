@@ -1154,6 +1154,12 @@ async def confirm_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
         _forget_flow(context)
         return ConversationHandler.END
 
+    _forget_flow(context)
+    await query.edit_message_text(_saved_transaction_text(row), parse_mode="HTML")
+    return ConversationHandler.END
+
+
+def _saved_transaction_text(row: Sequence[str | int]) -> str:
     date_value, category, subcategory, amount, transaction_type, note = row
     subcategory_label = "Источник дохода" if transaction_type == "Доход" else "Подкатегория"
     receipt = (
@@ -1166,9 +1172,7 @@ async def confirm_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
     )
     if note:
         receipt += f"\nПримечание: {escape(str(note))}"
-    _forget_flow(context)
-    await query.edit_message_text(receipt, parse_mode="HTML")
-    return ConversationHandler.END
+    return receipt
 
 
 async def cancel_flow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -1324,6 +1328,11 @@ def register_handlers(application: Application, settings: Settings) -> None:
         filters.User(user_id=settings.authorized_telegram_user_ids)
         & filters.ChatType.PRIVATE
     )
+    if getattr(settings, "finance_agent_enabled", False):
+        from finance_bot import agent_ui
+        application.add_handler(CallbackQueryHandler(
+            agent_ui.handle_confirmation, pattern=r"^agent:(?:save|cancel):[a-f0-9]{32}$"
+        ))
     if archive_ui.enabled(settings):
         application.add_handler(CallbackQueryHandler(archive_ui.archive_callback, pattern=r"^arc:(archive|clear|cancel|status):[a-f0-9-]{36}$"))
     application.add_handler(
@@ -1360,6 +1369,10 @@ def register_handlers(application: Application, settings: Settings) -> None:
     application.add_handler(CommandHandler("version", show_version, filters=authorized))
     application.add_handler(build_conversation(settings))
     application.add_handler(CommandHandler(["start", "help"], start_help, filters=authorized))
+    if getattr(settings, "finance_agent_enabled", False):
+        application.add_handler(
+            MessageHandler(filters.TEXT & ~filters.COMMAND & authorized, agent_ui.handle_text)
+        )
     application.add_handler(
         CallbackQueryHandler(stale_callback),
     )
